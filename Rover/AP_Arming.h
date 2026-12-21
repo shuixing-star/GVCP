@@ -24,6 +24,12 @@ public:
     bool arm(AP_Arming::Method method, bool do_arming_checks=true) override;
 
     void update_soft_armed();
+    bool mx_can_armable(uint8_t index) const override;
+    bool gvcp_output_enabled() const;
+    void gvcp_startup();
+
+private:
+    bool _gvcp_start_pending = true;
 
 protected:
     // the following check functions do not call into AP_Arming

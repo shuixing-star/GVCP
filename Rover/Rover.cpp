@@ -459,6 +459,7 @@ void Rover::one_second_loop(void)
 
     // update notify flags
     AP_Notify::flags.pre_arm_check = arming.pre_arm_checks(false);
+    arming.gvcp_startup();
     AP_Notify::flags.pre_arm_gps_check = true;
     AP_Notify::flags.armed = arming.is_armed();
     AP_Notify::flags.flying = hal.util->get_soft_armed();
@@ -533,5 +534,6 @@ AP_HAL_MAIN_CALLBACKS(&rover);
 
 void Rover::update_gvcp()
 {
-    g2.gvcp.update(control_mode == &mode_manual);
+    g2.gvcp.update(control_mode == &mode_manual,
+                   arming.gvcp_output_enabled() && hal.util->get_soft_armed());
 }
