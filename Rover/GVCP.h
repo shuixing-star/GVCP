@@ -47,6 +47,8 @@ private:
     uint32_t _last_iq_ms = 0;
     uint8_t _seen_nodes = 0;
     bool _zero_confirmed = false;
+    // Startup permission survives a normal shift, unlike per-gear readiness.
+    bool _drive_permitted = false;
     bool iq_limits_valid() const;
     void update_pedal_iq(uint32_t now, bool manual_mode, bool output_enabled);
     bool _inputs_ready = false;

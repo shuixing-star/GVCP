@@ -104,7 +104,12 @@ void GVCP::read_inputs(uint32_t now)
         _candidate = raw;
         _candidate_ms = now;
         _gear = Gear::Invalid;
-        stop();
+        if (!_pedal_iq || !_drive_permitted || raw == Gear::Invalid) {
+            stop();
+        } else {
+            // Withdraw torque immediately. A normal shift is not a new startup.
+            _ready = false;
+        }
     } else if (now - _candidate_ms >= 30) {
         _gear = raw;
     }
@@ -123,6 +128,7 @@ void GVCP::read_inputs(uint32_t now)
 
 void GVCP::stop()
 {
+    _drive_permitted = false;
     _target_rpm = 0;
     _target_current = 0;
     _ready = false;
@@ -233,7 +239,7 @@ void GVCP::update_pedal_iq(uint32_t now, bool manual_mode, bool output_enabled)
     const uint32_t elapsed = now - _last_iq_ms;
     _last_iq_ms = now;
     const uint8_t seen = _can.seen_nodes();
-    if (seen != _seen_nodes || (_ready && !output_enabled)) {
+    if (seen != _seen_nodes || (_drive_permitted && !output_enabled)) {
         stop();
         _seen_nodes = seen;
     }
@@ -242,23 +248,25 @@ void GVCP::update_pedal_iq(uint32_t now, bool manual_mode, bool output_enabled)
     const bool in_gear = _gear == Gear::Forward || _gear == Gear::Reverse;
     const int8_t direction = _gear == Gear::Reverse ? -1 : 1;
     if (!manual_mode || elapsed > 50 || !iq_limits_valid() || !_throttle_valid ||
-        _gear == Gear::Invalid || !_can.pair_healthy() ||
+        _candidate == Gear::Invalid || !_can.pair_healthy() ||
         (in_gear && (front * direction < -10 || rear * direction < -10))) {
         stop();
-    } else if (!_ready || !output_enabled) {
-        // Confirm rest before the normal Rover arming request and after interruptions.
-        // Once driving, lifting and reapplying the pedal while coasting is allowed.
-        _ready = false;
-        if (!is_zero(_throttle) || !_can.pair_stopped()) {
+    } else if (!_drive_permitted) {
+        // Qualify rest once on startup and after an actual interruption.
+        if (_gear == Gear::Invalid || !is_zero(_throttle) || !_can.pair_stopped()) {
             stop();
         } else if (!_zero_timing) {
             _zero_timing = true;
             _zero_ms = now;
         } else {
             _zero_confirmed = now - _zero_ms >= 300;
-            _ready = output_enabled && in_gear && _zero_confirmed;
+            _drive_permitted = output_enabled && _zero_confirmed;
         }
     }
+
+    // N and contact debounce always send STOP. Never carry pedal demand
+    // across a shift: accept a released sample in the new direction first.
+    _ready = _drive_permitted && in_gear && (_ready || is_zero(_throttle));
 
     // Truncate to 0.1 A so the encoded value never exceeds the requested limit.
     const int16_t da = _ready && in_gear ?
@@ -374,6 +382,7 @@ void GVCP::report(uint32_t now)
     const bool healthy = _pedal_iq ? _can.pair_healthy() : _can.healthy();
     gcs().send_named_float("GV_CAN_OK", healthy ? 1.0f : 0.0f);
     if (_pedal_iq) {
+        gcs().send_named_float("GV_PERMIT", _drive_permitted ? 1.0f : 0.0f);
         gcs().send_named_float("GV_NODES", float(_can.online_nodes()));
         gcs().send_named_float("GV_R_RPM", _can.motor(1).rpm);
         gcs().send_named_float("GV_R_IQ", _can.motor(1).current);
