@@ -81,6 +81,7 @@ public:
         DEADRECKON_FAILSAFE = 33, // only disarm uses this...
         BLACKBOX = 34,
         DDS = 35,
+        GVCP_LOCAL = 36,
         UNKNOWN = 100,
     };
 
@@ -238,6 +239,7 @@ protected:
     virtual bool system_checks(bool report);
 
     bool can_checks(bool report);
+    virtual bool mx_can_armable(uint8_t) const { return false; }
 
     bool fettec_checks(bool display_failure) const;
 

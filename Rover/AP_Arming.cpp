@@ -1,5 +1,69 @@
 #include "AP_Arming.h"
 #include "Rover.h"
+#include <SRV_Channel/SRV_Channel.h>
+
+bool AP_Arming_Rover::mx_can_armable(uint8_t index) const
+{
+    return rover.g2.gvcp.owns_driver(index) && rover.g2.gvcp.can_arm();
+}
+
+// Called after the drive task has already requested STOP on invalid feedback.
+void AP_Arming_Rover::gvcp_monitor()
+{
+    if (!rover.g2.gvcp.pedal_iq()) {
+        return;
+    }
+    // STOP is queued by GVCP before this monitor runs. Never turn this
+    // latch into an automatic retry, even if a K2 fault occurs as well.
+    if (rover.g2.gvcp.pedal_trip()) {
+        gvcp_cancel_restart();
+        if (armed) {
+            disarm(Method::GVCP_LOCAL, true);
+        }
+        const char *msg = "pedal jump: check GND, manual arm required";
+        const uint32_t stamp = AP_HAL::millis();
+        if (_gvcp_alarm != msg || stamp - _gvcp_notice_ms >= 5000U) {
+            _gvcp_alarm = msg;
+            _gvcp_notice_ms = stamp;
+            GCS_SEND_TEXT(MAV_SEVERITY_CRITICAL, "GVCP: %s", msg);
+        }
+        return;
+    }
+    const char *problem = rover.g2.gvcp.controller_error();
+    const uint32_t now = AP_HAL::millis();
+    if (problem != nullptr) {
+        if (armed && disarm(Method::GVCP_LOCAL, true)) {
+            // Only this disarm can request another automatic arm.
+            _gvcp_request = GVCPRequest::FaultRecovery;
+            GCS_SEND_TEXT(MAV_SEVERITY_CRITICAL, "GVCP: locked, auto retry after checks");
+        }
+        if (_gvcp_alarm != problem || now - _gvcp_notice_ms >= 5000U) {
+            _gvcp_alarm = problem;
+            _gvcp_notice_ms = now;
+            GCS_SEND_TEXT(MAV_SEVERITY_CRITICAL, "GVCP: %s", problem);
+        }
+    } else if (_gvcp_alarm != nullptr) {
+        _gvcp_alarm = nullptr;
+        GCS_SEND_TEXT(MAV_SEVERITY_INFO, "GVCP: both K2 online, faults clear");
+    }
+}
+
+// Called at 1 Hz after the normal Rover pre-arm checks.
+void AP_Arming_Rover::gvcp_startup()
+{
+    if (!rover.g2.gvcp.pedal_trip() &&
+        _gvcp_request != GVCPRequest::None && !armed && rover.g2.gvcp.pedal_iq() &&
+        rover.control_mode == &rover.mode_manual && rover.g2.gvcp.can_arm() &&
+        AP_Notify::flags.pre_arm_check) {
+        arm(Method::GVCP_LOCAL, true);
+    }
+}
+
+bool AP_Arming_Rover::gvcp_output_enabled() const
+{
+    return armed && arming_required() != Required::NO && is_armed_and_safety_off() &&
+           !SRV_Channels::get_emergency_stop() && rover.failsafe.bits == 0;
+}
 
 // perform pre_arm_rc_checks checks
 bool AP_Arming_Rover::rc_calibration_checks(const bool display_failure)
@@ -71,14 +135,31 @@ bool AP_Arming_Rover::gps_checks(bool display_failure)
 
 bool AP_Arming_Rover::pre_arm_checks(bool report)
 {
-    if (rover.g2.gvcp.enabled()) {
-        check_failed(report, "GVCP bench: drive locked");
-        return false;
+    if (armed) {
+        return true;
     }
 
-    if (armed) {
-        // if we are already armed then skip the checks
-        return true;
+    if (rover.g2.gvcp.enabled()) {
+        const char *reason = nullptr;
+        if (SRV_Channels::get_emergency_stop()) {
+            reason = "emergency stop active";
+        } else if (rover.failsafe.bits != 0) {
+            reason = "Rover failsafe active";
+        } else if (rover.control_mode != &rover.mode_manual) {
+            reason = "select Manual";
+        } else if (checks_to_perform == 0 || arming_required() == Required::NO) {
+            reason = "Rover arming checks disabled";
+        } else {
+            reason = rover.g2.gvcp.prearm_error();
+        }
+        if (reason != nullptr) {
+            check_failed(report, "GVCP: %s", reason);
+            return false;
+        }
+
+        // In Manual, GVCP owns both CAN axles. The legacy PWM drive stays disarmed.
+        // Keep the platform and mode checks, without the sailboat or waypoint setup.
+        return AP_Arming::pre_arm_checks(report) && mode_checks(report) && oa_check(report);
     }
 
     //are arming checks disabled?
@@ -121,7 +202,14 @@ void AP_Arming_Rover::update_soft_armed()
  */
 bool AP_Arming_Rover::arm(AP_Arming::Method method, const bool do_arming_checks)
 {
-    if (rover.g2.gvcp.enabled()) {
+    if (rover.g2.gvcp.enabled() &&
+        (!rover.g2.gvcp.pedal_iq() || !do_arming_checks || checks_to_perform == 0 ||
+         arming_required() == Required::NO ||
+         (method != Method::GVCP_LOCAL && method != Method::MAVLINK))) {
+        return false;
+    }
+    if (rover.g2.gvcp.pedal_trip() &&
+        (method != Method::MAVLINK || armed || !rover.g2.gvcp.can_arm())) {
         return false;
     }
     if (!AP_Arming::arm(method, do_arming_checks)) {
@@ -129,6 +217,11 @@ bool AP_Arming_Rover::arm(AP_Arming::Method method, const bool do_arming_checks)
         return false;
     }
 
+    if (method == Method::MAVLINK && rover.g2.gvcp.pedal_trip()) {
+        rover.g2.gvcp.manual_arm_completed();
+        _gvcp_alarm = nullptr;
+    }
+    gvcp_cancel_restart();
     // Set the SmartRTL home location. If activated, SmartRTL will ultimately try to land at this point
     rover.g2.smart_rtl.set_home(true);
 
@@ -150,6 +243,10 @@ bool AP_Arming_Rover::arm(AP_Arming::Method method, const bool do_arming_checks)
  */
 bool AP_Arming_Rover::disarm(const AP_Arming::Method method, bool do_disarm_checks)
 {
+    if (rover.g2.gvcp.pedal_iq()) {
+        gvcp_cancel_restart();
+        rover.g2.gvcp.stop();
+    }
     if (!AP_Arming::disarm(method, do_disarm_checks)) {
         return false;
     }

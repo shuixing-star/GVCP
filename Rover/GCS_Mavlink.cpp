@@ -665,6 +665,14 @@ MAV_RESULT GCS_MAVLINK_Rover::handle_command_int_packet(const mavlink_command_in
 {
     switch (packet.command) {
 
+    case MAV_CMD_COMPONENT_ARM_DISARM:
+        // Common MAVLink accepts disarm on an already locked vehicle without
+        // invoking disarm(). Cancel any pending local restart in that case.
+        if (is_zero(packet.param1) && rover.g2.gvcp.pedal_iq()) {
+            rover.arming.gvcp_cancel_restart();
+        }
+        return GCS_MAVLINK::handle_command_int_packet(packet, msg);
+
     case MAV_CMD_DO_CHANGE_SPEED:
         // param1 : unused
         // param2 : new speed in m/s
@@ -688,6 +696,20 @@ MAV_RESULT GCS_MAVLINK_Rover::handle_command_int_packet(const mavlink_command_in
         return MAV_RESULT_FAILED;
 
     case MAV_CMD_DO_MOTOR_TEST:
+        // Consume GVCP motor tests before Rover can arm or drive unrelated PWM outputs.
+        if (rover.g2.gvcp.pedal_iq()) {
+            return MAV_RESULT_DENIED;
+        }
+        if (rover.g2.gvcp.enabled()) {
+            const bool preview = rover.g2.gvcp.button_preview(packet.param1, packet.param2,
+                                                             packet.param3, packet.param4);
+            if (preview) {
+                GCS_SEND_TEXT(MAV_SEVERITY_WARNING, "GVCP preview: %s", rover.g2.gvcp.block_reason());
+            } else {
+                GCS_SEND_TEXT(MAV_SEVERITY_WARNING, "GVCP denied: %s", rover.g2.gvcp.block_reason());
+            }
+            return MAV_RESULT_DENIED;
+        }
         // param1 : motor sequence number (a number from 1 to max number of motors on the vehicle)
         // param2 : throttle type (0=throttle percentage, 1=PWM, 2=pilot throttle channel pass-through. See MOTOR_TEST_THROTTLE_TYPE enum)
         // param3 : throttle (range depends upon param2)

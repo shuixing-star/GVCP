@@ -24,6 +24,17 @@ public:
     bool arm(AP_Arming::Method method, bool do_arming_checks=true) override;
 
     void update_soft_armed();
+    bool mx_can_armable(uint8_t index) const override;
+    bool gvcp_output_enabled() const;
+    void gvcp_startup();
+    void gvcp_monitor();
+    void gvcp_cancel_restart() { _gvcp_request = GVCPRequest::None; }
+
+private:
+    enum class GVCPRequest : uint8_t { Boot, FaultRecovery, None };
+    GVCPRequest _gvcp_request = GVCPRequest::Boot;
+    const char *_gvcp_alarm = nullptr;
+    uint32_t _gvcp_notice_ms = 0;
 
 protected:
     // the following check functions do not call into AP_Arming

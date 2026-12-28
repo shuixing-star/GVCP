@@ -1288,7 +1288,9 @@ bool AP_Arming::can_checks(bool report)
                     break;
                 }
                 case AP_CAN::Protocol::MX_CAN:
-                    // The local MX CAN bench driver does not permit motor arming.
+                    if (mx_can_armable(i)) {
+                        break;
+                    }
                     check_failed(ARMING_CHECK_SYSTEM, report, "MX CAN: bench drive locked");
                     return false;
                 case AP_CAN::Protocol::EFI_NWPMU:
@@ -2033,6 +2035,7 @@ void AP_Arming::check_forced_logging(const AP_Arming::Method method)
             return;
 
         case Method::RUDDER:
+        case Method::GVCP_LOCAL:
         case Method::MAVLINK:
         case Method::AUXSWITCH:
         case Method::MOTORTEST:
